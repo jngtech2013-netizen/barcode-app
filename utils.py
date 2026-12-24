@@ -912,12 +912,17 @@ def backup_data_to_new_sheet(container_data):
             if len(existing_values) > 1:
                 existing_df = backup_values_to_frame(existing_values)
                 dup_nos = overlapping_container_nos(existing_df, df_new)
-                df_final = merge_backup_frames(existing_df, df_new)
-                backup_sheet.clear()
-                backup_sheet.update('A1', [SHEET_HEADERS] + df_final.values.tolist(), value_input_option='USER_ENTERED')
                 if dup_nos:
+                    # 같은 등록 건을 다시 백업할 때만 시트 전체를 다시 쓴다(덮어쓰기).
+                    df_final = merge_backup_frames(existing_df, df_new)
+                    backup_sheet.clear()
+                    backup_sheet.update('A1', [SHEET_HEADERS] + df_final.values.tolist(), value_input_option='USER_ENTERED')
                     overwritten.extend(dup_nos)
                     log_change(f"백업 덮어쓰기: {', '.join(dup_nos)} ({daily_backup_name})")
+                elif not df_new.empty:
+                    # 겹치는 건이 없으면 끝에 덧붙이기만 한다. 전체를 지우고 다시 쓰면
+                    # 두 기기가 동시에 선적완료할 때 먼저 쓴 쪽의 기록이 사라질 수 있다.
+                    backup_sheet.append_rows(df_new.values.tolist(), value_input_option='USER_ENTERED')
             else:
                 # 헤더만 있거나 빈 시트인 경우 A1부터 명시적으로 덮어쓰기
                 backup_sheet.update('A1', [SHEET_HEADERS] + df_new.values.tolist(), value_input_option='USER_ENTERED')

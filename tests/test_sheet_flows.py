@@ -35,7 +35,10 @@ class FakeWorksheet:
     def col_values(self, col):
         return [r[col - 1] if len(r) >= col else '' for r in self.rows]
 
+    clear_calls = 0
+
     def clear(self):
+        self.clear_calls += 1
         self.rows = []
 
     def update(self, rng, values, value_input_option=None):
@@ -188,6 +191,40 @@ def test_same_minute_registrations_stay_separate(ss):
     daily, monthly = _today_names()
     assert _dests(ss.worksheet(daily)) == ['기타', '베트남']
     assert _dests(ss.worksheet(monthly)) == ['기타', '베트남']
+
+
+def test_daily_backup_appends_without_rewrite_when_no_overlap(ss):
+    # 겹치는 건이 없으면 일별 시트를 지우고 다시 쓰지 않는다 (동시 완료 시 유실 방지)
+    _main(ss)
+    utils.backup_data_to_new_sheet([_completed(NEIGHBOR)])
+    daily, monthly = _today_names()
+    ws = ss.worksheet(daily)
+    # 다른 기기가 그 사이 추가한 행을 흉내: 이 기기가 다시 읽기 전 시트에 직접 추가
+    ws.append_row(_sheet_row(_completed(OTHER)))
+    utils.backup_data_to_new_sheet([_completed(VIETNAM)])
+    assert ws.clear_calls == 0
+    assert _dests(ws) == ['기타', '박닌', '베트남']
+
+
+def test_concurrent_completion_keeps_both_rows(ss):
+    # 두 기기가 같은 시트를 '읽은 직후' 각자 쓰는 상황: 둘 다 덧붙이기라 서로 지우지 않는다
+    _main(ss)
+    utils.backup_data_to_new_sheet([_completed(NEIGHBOR)])  # 시트 생성
+    daily, _ = _today_names()
+    ws = ss.worksheet(daily)
+    stale = ws.get_all_values()  # 두 기기가 동시에 읽은 시점의 값
+    orig = ws.get_all_values
+    calls = {'n': 0}
+
+    def stale_read():
+        calls['n'] += 1
+        return [list(r) for r in stale]
+    ws.get_all_values = stale_read
+    utils.backup_data_to_new_sheet([_completed(OTHER)])
+    utils.backup_data_to_new_sheet([_completed(VIETNAM)])
+    ws.get_all_values = orig
+    assert calls['n'] == 2
+    assert _dests(ws) == ['기타', '박닌', '베트남']
 
 
 def test_rebackup_same_registration_overwrites_not_duplicates(ss):
