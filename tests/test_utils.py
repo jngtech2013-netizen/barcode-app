@@ -11,6 +11,7 @@ from datetime import date
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import pandas as pd
+import pytest
 
 from container_ocr import is_valid_check_digit
 from utils import (
@@ -25,6 +26,9 @@ from utils import (
     filter_backup_sheets,
     make_zpl,
     find_row_by_container_no,
+    registered_at_key,
+    container_key,
+    find_row_indices_by_key,
 )
 
 
@@ -139,6 +143,36 @@ def test_different_number_is_not_duplicate():
     assert find_same_day_duplicate(rows, "ABCU1234560", TODAY) is None
 
 
+# --- '기타' 예외: 기존·신규 중 한쪽만 '기타'일 때만 같은 번호 허용 ---
+
+@pytest.mark.parametrize("old_dest, new_dest, blocked", [
+    ("기타", "베트남", False),
+    ("베트남", "기타", False),
+    ("기타", "기타", True),
+    ("베트남", "박닌", True),
+    ("베트남", "베트남", True),
+])
+def test_other_destination_exception(old_dest, new_dest, blocked):
+    rows = [{**_row("ABCU1234560", pd.Timestamp("2026-07-30 09:00:00")), '출고처': old_dest}]
+    dup = find_same_day_duplicate(rows, "ABCU1234560", TODAY, new_destination=new_dest)
+    assert (dup is not None) == blocked
+
+
+def test_other_exception_ignores_whitespace():
+    rows = [{**_row("ABCU1234560", pd.Timestamp("2026-07-30 09:00:00")), '출고처': ' 기타 '}]
+    assert find_same_day_duplicate(rows, "ABCU1234560", TODAY, new_destination="베트남") is None
+
+
+def test_other_exception_blocks_when_any_conflicting_row_exists():
+    # 기타(허용 대상)와 베트남(차단 대상)이 모두 있으면 베트남 신규는 차단
+    rows = [
+        {**_row("ABCU1234560", pd.Timestamp("2026-07-30 08:00:00")), '출고처': '기타'},
+        {**_row("ABCU1234560", pd.Timestamp("2026-07-30 09:00:00"), pos="3"), '출고처': '박닌'},
+    ]
+    dup = find_same_day_duplicate(rows, "ABCU1234560", TODAY, new_destination="베트남")
+    assert dup is not None and dup['출고처'] == '박닌'
+
+
 def test_empty_input_is_not_duplicate():
     rows = [_row("ABCU1234560", pd.Timestamp("2026-07-30 09:00:00"))]
     assert find_same_day_duplicate(rows, "", TODAY) is None
@@ -178,9 +212,10 @@ def test_backup_values_to_frame_aligns_columns():
 
 
 def test_merge_keeps_new_record_for_same_container():
-    # 같은 번호가 이미 있으면 새 기록이 이긴다 (일별·월별 동일)
+    # 같은 등록 건(번호+등록일시)이 이미 있으면 새 기록이 이긴다 (일별·월별 동일)
     existing = backup_values_to_frame(BACKUP_VALUES)
     new = _new_frame([{'컨테이너 번호': 'ABCU1234560', '출고처': '하택',
+                       '등록일시': '2026-07-30 09:00:00',
                        '완료일시': '2026-07-30 18:00:00'}])
     merged = merge_backup_frames(existing, new)
     rows = merged[merged['컨테이너 번호'] == 'ABCU1234560']
@@ -191,10 +226,36 @@ def test_merge_keeps_new_record_for_same_container():
 
 def test_merge_keeps_untouched_existing_rows():
     existing = backup_values_to_frame(BACKUP_VALUES)
-    new = _new_frame([{'컨테이너 번호': 'ABCU1234560', '출고처': '하택'}])
+    new = _new_frame([{'컨테이너 번호': 'ABCU1234560', '출고처': '하택',
+                       '등록일시': '2026-07-30 09:00:00'}])
     merged = merge_backup_frames(existing, new)
     assert len(merged) == 2  # 기존 2건 중 1건만 갱신되고 나머지는 유지
     assert (merged['컨테이너 번호'] == 'MSCU1234566').any()
+
+
+def test_merge_keeps_both_records_when_registered_at_differs():
+    # '기타' 반입(09:00 등록) 후 같은 번호를 베트남으로 반출(13:00 등록) → 실적 2건 모두 유지
+    existing = backup_values_to_frame([
+        SHEET_HEADERS,
+        ['ABCU1234560', '기타', '40', '', '선적완료', '2026-07-30 09:00:00', '2026-07-30 10:00:00', '1'],
+    ])
+    new = _new_frame([{'컨테이너 번호': 'ABCU1234560', '출고처': '베트남',
+                       '상태': '선적완료', '등록일시': '2026-07-30 13:00:00',
+                       '완료일시': '2026-07-30 15:00:00'}])
+    assert overlapping_container_nos(existing, new) == []  # 덮어쓰기 아님
+    merged = merge_backup_frames(existing, new)
+    assert sorted(merged['출고처']) == ['기타', '베트남']
+
+
+def test_merge_matches_same_registration_despite_format():
+    # 세션(초 포함)과 시트(표시 형식) 값이 달라도 같은 분이면 같은 등록 건으로 본다
+    existing = backup_values_to_frame([
+        SHEET_HEADERS,
+        ['ABCU1234560', '박닌', '20', '', '선적완료', '2026-07-30 9:00:00', '', '3'],
+    ])
+    new = _new_frame([{'컨테이너 번호': 'ABCU1234560', '출고처': '박닌',
+                       '등록일시': '2026-07-30 09:00:27'}])
+    assert len(merge_backup_frames(existing, new)) == 1
 
 
 def test_merge_appends_when_no_overlap():
@@ -207,7 +268,8 @@ def test_merge_appends_when_no_overlap():
 
 def test_overlapping_returns_numbers_that_will_be_overwritten():
     existing = backup_values_to_frame(BACKUP_VALUES)
-    new = _new_frame([{'컨테이너 번호': 'ABCU1234560'}, {'컨테이너 번호': 'TGHU7654320'}])
+    new = _new_frame([{'컨테이너 번호': 'ABCU1234560', '등록일시': '2026-07-30 09:00:00'},
+                      {'컨테이너 번호': 'TGHU7654320'}])
     assert overlapping_container_nos(existing, new) == ['ABCU1234560']
 
 
@@ -219,8 +281,43 @@ def test_overlapping_empty_when_all_new():
 
 def test_overlapping_reports_each_number_once():
     existing = backup_values_to_frame(BACKUP_VALUES)
-    new = _new_frame([{'컨테이너 번호': 'ABCU1234560'}, {'컨테이너 번호': 'ABCU1234560'}])
+    same = {'컨테이너 번호': 'ABCU1234560', '등록일시': '2026-07-30 09:00:00'}
+    new = _new_frame([same, same])
     assert overlapping_container_nos(existing, new) == ['ABCU1234560']
+
+
+# --- 행 식별 키 (번호 + 등록일시) ---
+def test_registered_at_key_normalizes_to_minute():
+    assert registered_at_key(pd.Timestamp("2026-07-30 09:05:41.123")) == "2026-07-30 09:05"
+    assert registered_at_key("2026-07-30 9:05:00") == "2026-07-30 09:05"
+    assert registered_at_key(None) == ""
+    assert registered_at_key(pd.NaT) == ""
+    assert registered_at_key("") == ""
+
+
+def test_container_key_distinguishes_same_number():
+    a = {'컨테이너 번호': 'ABCU1234560', '등록일시': pd.Timestamp("2026-07-30 09:00:10")}
+    b = {'컨테이너 번호': 'ABCU1234560', '등록일시': pd.Timestamp("2026-07-30 13:00:00")}
+    a_sheet = {'컨테이너 번호': ' abcu1234560 ', '등록일시': '2026-07-30 09:00:00'}
+    assert container_key(a) != container_key(b)
+    assert container_key(a) == container_key(a_sheet)
+
+
+def test_find_row_indices_by_key_picks_only_that_registration():
+    values = [
+        SHEET_HEADERS,
+        ['ABCU1234560', '기타', '40', '', '선적중', '2026-07-30 09:00:00', '', '1'],
+        ['MSCU1234566', '박닌', '40', '', '선적중', '2026-07-30 10:00:00', '', '2'],
+        ['ABCU1234560', '베트남', '40', '', '선적중', '2026-07-30 13:00:00', '', '3'],
+    ]
+    assert find_row_indices_by_key(values, 'ABCU1234560', pd.Timestamp("2026-07-30 13:00:05")) == [3]
+    assert find_row_indices_by_key(values, 'ABCU1234560', "2026-07-30 09:00:00") == [1]
+    assert find_row_indices_by_key(values, 'ABCU1234560', "2026-07-29 09:00:00") == []
+
+
+def test_find_row_indices_by_key_legacy_empty_registered_at():
+    values = [SHEET_HEADERS, ['ABCU1234560', '박닌', '40', '', '선적중', '', '', '1']]
+    assert find_row_indices_by_key(values, 'ABCU1234560', None) == [1]
 
 
 # --- filter_backup_sheets ---

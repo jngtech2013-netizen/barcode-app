@@ -198,13 +198,73 @@ def normalize_container_no(value) -> str:
     return str(value).strip().upper()
 
 
-def find_same_day_duplicate(container_list, container_no, today):
+def registered_at_key(value) -> str:
+    """등록일시를 행 식별용 문자열(분 단위, 'YYYY-MM-DD HH:MM')로 맞춘다.
+
+    세션에는 Timestamp(초·마이크로초 포함), 시트에서는 문자열로 읽히므로 그대로 비교하면
+    어긋난다. 분 단위로 맞춰 비교한다. 빈 값/NaT는 '', 해석 불가 값은 원문 그대로.
+    """
+    if value is None:
+        return ''
+    try:
+        if pd.isna(value):
+            return ''
+    except (TypeError, ValueError):
+        pass
+    s = str(value).strip()
+    if not s:
+        return ''
+    ts = pd.to_datetime(s, errors='coerce')
+    return ts.strftime('%Y-%m-%d %H:%M') if pd.notna(ts) else s
+
+
+def container_key(item) -> tuple:
+    """한 행(컨테이너 1건)을 구분하는 키 = (컨테이너 번호, 등록일시).
+
+    '기타' 예외로 같은 번호가 동시에 여러 줄 있을 수 있으므로, 번호만으로는 행을
+    특정할 수 없다. 선적완료·삭제·수정·백업 중복 판단은 모두 이 키로 한다.
+    """
+    return (normalize_container_no(item.get('컨테이너 번호')), registered_at_key(item.get('등록일시')))
+
+
+def find_row_indices_by_key(values, container_no, registered_at):
+    """get_all_values() 결과에서 (번호, 등록일시)가 같은 데이터 행의 0-based 인덱스(헤더=0) 목록."""
+    if not values or not container_no:
+        return []
+    headers = values[0]
+    if '컨테이너 번호' not in headers:
+        return []
+    cno_idx = headers.index('컨테이너 번호')
+    reg_idx = headers.index('등록일시') if '등록일시' in headers else None
+    target = (normalize_container_no(container_no), registered_at_key(registered_at))
+    found = []
+    for i, row in enumerate(values[1:], start=1):
+        cno = row[cno_idx] if len(row) > cno_idx else ''
+        reg = row[reg_idx] if reg_idx is not None and len(row) > reg_idx else ''
+        if (normalize_container_no(cno), registered_at_key(reg)) == target:
+            found.append(i)
+    return found
+
+
+OTHER_DESTINATION = '기타'  # 반입자재 출고처. 같은 번호 재등록 예외 판단에 쓴다.
+
+
+def _is_other_destination(value) -> bool:
+    return str(value or '').strip() == OTHER_DESTINATION
+
+
+def find_same_day_duplicate(container_list, container_no, today, new_destination=None):
     """오늘(KST) 등록된 것 중 같은 번호가 있으면 그 항목을, 없으면 None을 반환한다.
 
     컨테이너 번호는 재사용되는 자산이라 과거에 쓰인 번호는 다시 등록할 수 있어야 한다.
     따라서 '같은 날 같은 번호를 두 번 등록'하는 것(등록 버튼 중복 클릭, 다른 사람이
     방금 등록한 줄 모르고 또 등록)만 막는다.
     등록일시가 비어 있는 레거시 행은 날짜를 판단할 수 없으므로 검사 대상에서 뺀다.
+
+    '기타' 예외: new_destination을 주면, 기존과 신규 중 한쪽만 '기타'인 경우는 중복으로
+    보지 않는다. 반입자재('기타')를 하차한 뒤 다른 출고처로 선적하는 경우를 위한 것이다.
+        기존 기타 / 신규 베트남 → 허용      기존 베트남 / 신규 기타 → 허용
+        기타/기타, 베트남/박닌, 베트남/베트남 → 차단
     """
     target = normalize_container_no(container_no)
     if not target:
@@ -213,8 +273,12 @@ def find_same_day_duplicate(container_list, container_no, today):
         if normalize_container_no(c.get('컨테이너 번호')) != target:
             continue
         ts = pd.to_datetime(c.get('등록일시'), errors='coerce')
-        if pd.notna(ts) and ts.date() == today:
-            return c
+        if not (pd.notna(ts) and ts.date() == today):
+            continue
+        if new_destination is not None and (
+                _is_other_destination(c.get('출고처')) != _is_other_destination(new_destination)):
+            continue  # 한쪽만 '기타' → 허용
+        return c
     return None
 
 
@@ -230,20 +294,31 @@ def backup_values_to_frame(values):
     return df
 
 
+def _frame_keys(df):
+    """DataFrame 각 행의 (번호, 등록일시) 키 목록."""
+    regs = df['등록일시'] if '등록일시' in df.columns else [''] * len(df)
+    return [(normalize_container_no(c), registered_at_key(r)) for c, r in zip(df['컨테이너 번호'], regs)]
+
+
 def merge_backup_frames(df_existing, df_new):
-    """기존 백업 행과 새 행을 합쳐 컨테이너 번호당 최신 1건만 남긴다.
-    일별·월별 백업이 같은 규칙을 쓰도록 한 곳에 모아둔다."""
-    return pd.concat([df_existing, df_new]).drop_duplicates(subset=['컨테이너 번호'], keep='last')
+    """기존 백업 행과 새 행을 합쳐 (번호, 등록일시)당 최신 1건만 남긴다.
+    일별·월별 백업이 같은 규칙을 쓰도록 한 곳에 모아둔다.
+
+    같은 번호라도 등록일시가 다르면 별개의 실적(예: '기타' 반입 후 다른 출고처로 반출)
+    이므로 둘 다 남긴다. 같은 등록 건을 다시 백업할 때만 새 기록으로 덮어쓴다."""
+    merged = pd.concat([df_existing, df_new], ignore_index=True)
+    keep = ~pd.Series(_frame_keys(merged)).duplicated(keep='last').values
+    return merged[keep]
 
 
 def overlapping_container_nos(df_existing, df_new):
-    """기존 백업 행과 새 행에 동시에 있는 컨테이너 번호 목록 = 덮어쓰게 될 대상.
+    """기존 백업 행과 새 행에 동시에 있는 (번호, 등록일시) 건의 번호 목록 = 덮어쓰게 될 대상.
     merge_backup_frames가 조용히 교체해버리기 전에 로그로 남기려고 미리 뽑는다."""
-    existing = set(df_existing['컨테이너 번호'])
+    existing = set(_frame_keys(df_existing))
     seen, dup = set(), []
-    for no in df_new['컨테이너 번호']:
-        if no in existing and no not in seen:
-            seen.add(no)
+    for key, no in zip(_frame_keys(df_new), df_new['컨테이너 번호']):
+        if key in existing and key not in seen:
+            seen.add(key)
             dup.append(no)
     return dup
 
@@ -429,6 +504,13 @@ def find_row_by_container_no(worksheet, container_no):
             return i + 1  # 1-based 행 번호
     return None
 
+
+def find_row_by_key(worksheet, container_no, registered_at):
+    """(번호, 등록일시)로 시트의 실제 행 번호(1-based)를 찾는다. 없으면 None.
+    같은 번호가 여러 줄 있어도('기타' 예외) 정확히 그 등록 건의 행만 찾는다."""
+    found = find_row_indices_by_key(worksheet.get_all_values(), container_no, registered_at)
+    return found[0] + 1 if found else None
+
 # --- 로그 기록 함수 (공용) ---
 def log_change(action):
     spreadsheet = connect_to_gsheet()
@@ -561,7 +643,8 @@ def update_row_in_gsheet(data):
         ensure_text_format(worksheet, '씰 번호')
         ensure_sheet_headers(worksheet)
         container_no = data.get('컨테이너 번호')
-        row_num = find_row_by_container_no(worksheet, container_no)
+        # 같은 번호가 여러 줄일 수 있으므로('기타' 예외) 등록일시까지 맞는 행을 고친다.
+        row_num = find_row_by_key(worksheet, container_no, data.get('등록일시'))
         if row_num is None:
             return False, f"'{container_no}' 컨테이너를 시트에서 찾을 수 없습니다. '데이터 새로고침' 후 다시 시도해주세요."
 
@@ -590,14 +673,21 @@ def update_row_in_gsheet(data):
         return False, str(e)
 
 
-def delete_row_from_gsheet(container_no):
+def delete_row_from_gsheet(item, missing_ok=False):
+    """메인 시트에서 컨테이너 1건(번호+등록일시가 같은 행)만 삭제한다.
+
+    같은 번호의 다른 등록 건('기타' 예외로 함께 있는 줄)은 건드리지 않는다.
+    missing_ok=True면 행이 이미 없을 때(다른 기기에서 먼저 처리) 성공으로 본다."""
+    container_no = item.get('컨테이너 번호')
     spreadsheet = connect_to_gsheet()
     if spreadsheet is None:
         return False, "Google Sheets에 연결되지 않았습니다."
     try:
         worksheet = get_stable_worksheet(MAIN_SHEET_NAME)
-        row_num = find_row_by_container_no(worksheet, container_no)
+        row_num = find_row_by_key(worksheet, container_no, item.get('등록일시'))
         if row_num is None:
+            if missing_ok:
+                return True, "이미 없음"
             return False, f"'{container_no}' 컨테이너를 시트에서 찾을 수 없습니다. '데이터 새로고침' 후 다시 시도해주세요."
         worksheet.delete_rows(row_num)
         log_change(f"데이터 삭제: {container_no}")
@@ -649,15 +739,18 @@ def delete_rows_by_container_nos(container_nos):
         return False, str(e)
 
 
-def delete_from_backup_sheets(container_nos, source_sheet_name):
+def delete_from_backup_sheets(items, source_sheet_name):
     """복구된 컨테이너를 해당 일별/월별 백업 시트에서만 삭제
+    items: 삭제할 컨테이너 dict 목록. (번호, 등록일시)가 같은 행만 지운다 —
+           같은 번호의 다른 실적('기타' 반입분 등)은 남긴다.
     source_sheet_name: 복구한 시트명 (예: 백업_2025-04-25 또는 백업_2025-04)
     """
     spreadsheet = connect_to_gsheet()
     if spreadsheet is None:
         return False, "Google Sheets에 연결되지 않았습니다."
     try:
-        container_nos_set = set(container_nos)
+        target_keys = {container_key(it) for it in items}
+        container_nos = [it.get('컨테이너 번호') for it in items]
 
         # 복구한 시트명에서 날짜 추출 후 관련 시트 목록 결정
         date_part = source_sheet_name.replace(BACKUP_PREFIX, '')  # 예: 2025-04-25 or 2025-04
@@ -687,20 +780,14 @@ def delete_from_backup_sheets(container_nos, source_sheet_name):
                 if len(all_values) < 2:
                     continue
 
-                headers = all_values[0]
-                if '컨테이너 번호' not in headers:
-                    continue
-
-                col_idx = headers.index('컨테이너 번호')
-
-                # 삭제할 행 번호를 역순으로 수집
+                # 삭제할 행 번호(1-based) 수집 — 아래에서 역순으로 지운다
                 rows_to_delete = [
-                    i + 2  # 헤더(1행) + 0-index 보정
-                    for i, row in enumerate(all_values[1:])
-                    if len(row) > col_idx and row[col_idx] in container_nos_set
+                    idx + 1
+                    for cno, reg in target_keys
+                    for idx in find_row_indices_by_key(all_values, cno, reg)
                 ]
 
-                for row_num in sorted(rows_to_delete, reverse=True):
+                for row_num in sorted(set(rows_to_delete), reverse=True):
                     ws.delete_rows(row_num)
                     total_deleted += 1
 
@@ -769,7 +856,7 @@ def update_row_in_backup_sheets(data, source_sheet_name):
                 continue
             ensure_text_format(ws, '씰 번호')
             ensure_sheet_headers(ws)
-            row_num = find_row_by_container_no(ws, container_no)
+            row_num = find_row_by_key(ws, container_no, data.get('등록일시'))
             if row_num is None:
                 continue
             ws.update(f'A{row_num}:{_last_col_letter()}{row_num}', [row_to_update], value_input_option='USER_ENTERED')
@@ -875,10 +962,20 @@ def backup_data_to_new_sheet(container_data):
         return False, str(e)
 
 
-def move_containers_between_backup_sheets(container_nos, source_sheet_name, target_date_str, update_completion_date):
+def row_indices_matching_keys(values, keys):
+    """get_all_values() 결과에서 (번호, 등록일시) 키가 keys에 속하는 데이터 행의
+    0-based 인덱스(헤더=0)를 오름차순으로 돌려준다. 같은 번호의 다른 등록 건은 제외."""
+    found = set()
+    for cno, reg in set(keys):
+        found.update(find_row_indices_by_key(values, cno, reg))
+    return sorted(found)
+
+
+def move_containers_between_backup_sheets(items, source_sheet_name, target_date_str, update_completion_date):
     """백업 시트 간 컨테이너 데이터 이동
-    
-    container_nos: 이동할 컨테이너 번호 리스트
+
+    items: 이동할 컨테이너 dict 목록 ('컨테이너 번호', '등록일시'). (번호, 등록일시)가
+           같은 행만 옮긴다 — 같은 날 같은 번호의 다른 실적('기타' 반입분 등)은 그대로 둔다.
     source_sheet_name: 원본 시트명 (예: 백업_2025-04-28)
     target_date_str: 대상 날짜 문자열 (예: 2025-04-27)
     update_completion_date: True면 완료일시를 target_date로 수정
@@ -887,7 +984,8 @@ def move_containers_between_backup_sheets(container_nos, source_sheet_name, targ
     if spreadsheet is None:
         return False, "Google Sheets에 연결되지 않았습니다."
     try:
-        container_nos_set = set(container_nos)
+        target_keys = {container_key(it) for it in items}
+        container_nos = [it.get('컨테이너 번호') for it in items]
         source_date_str = source_sheet_name.replace(BACKUP_PREFIX, '')
         target_daily_name = f"{BACKUP_PREFIX}{target_date_str}"
         target_month_str = target_date_str[:7]
@@ -907,23 +1005,23 @@ def move_containers_between_backup_sheets(container_nos, source_sheet_name, targ
         if '컨테이너 번호' not in headers:
             return False, "원본 시트에 컨테이너 번호 컬럼이 없습니다."
 
-        col_idx = headers.index('컨테이너 번호')
         completion_col_idx = headers.index('완료일시') if '완료일시' in headers else None
         seal_col_idx = headers.index('씰 번호') if '씰 번호' in headers else None
 
         rows_to_move = []
         rows_to_delete = []
-        for i, row in enumerate(source_values[1:]):
-            if len(row) > col_idx and row[col_idx] in container_nos_set:
-                row_data = list(row)
-                # 선행 0 보존을 위해 씰 번호를 강제 텍스트로 (USER_ENTERED 재기록 대비)
-                if seal_col_idx is not None and seal_col_idx < len(row_data):
-                    row_data[seal_col_idx] = force_text_seal(row_data[seal_col_idx])
-                # 완료일시 수정 옵션
-                if update_completion_date and completion_col_idx is not None:
-                    row_data[completion_col_idx] = f"{target_date_str} 00:00:00"
-                rows_to_move.append(row_data)
-                rows_to_delete.append(i + 2)  # 헤더 + 0-index 보정
+        for idx in row_indices_matching_keys(source_values, target_keys):
+            row_data = list(source_values[idx])
+            # 선행 0 보존을 위해 씰 번호를 강제 텍스트로 (USER_ENTERED 재기록 대비)
+            if seal_col_idx is not None and seal_col_idx < len(row_data):
+                row_data[seal_col_idx] = force_text_seal(row_data[seal_col_idx])
+            # 완료일시 수정 옵션
+            if update_completion_date and completion_col_idx is not None:
+                while len(row_data) <= completion_col_idx:
+                    row_data.append('')
+                row_data[completion_col_idx] = f"{target_date_str} 00:00:00"
+            rows_to_move.append(row_data)
+            rows_to_delete.append(idx + 1)  # 1-based 행 번호
 
         if not rows_to_move:
             return False, "원본 시트에서 해당 컨테이너를 찾을 수 없습니다."
@@ -957,14 +1055,9 @@ def move_containers_between_backup_sheets(container_nos, source_sheet_name, targ
                 source_monthly_ws = spreadsheet.worksheet(source_monthly_name)
                 monthly_values = source_monthly_ws.get_all_values()
                 if len(monthly_values) >= 2:
-                    monthly_col_idx = monthly_values[0].index('컨테이너 번호') if '컨테이너 번호' in monthly_values[0] else None
-                    if monthly_col_idx is not None:
-                        monthly_rows_to_delete = [
-                            i + 2 for i, row in enumerate(monthly_values[1:])
-                            if len(row) > monthly_col_idx and row[monthly_col_idx] in container_nos_set
-                        ]
-                        for row_num in sorted(monthly_rows_to_delete, reverse=True):
-                            source_monthly_ws.delete_rows(row_num)
+                    monthly_rows_to_delete = [i + 1 for i in row_indices_matching_keys(monthly_values, target_keys)]
+                    for row_num in sorted(monthly_rows_to_delete, reverse=True):
+                        source_monthly_ws.delete_rows(row_num)
 
             # 대상 월별 시트에 추가
             if target_monthly_name in all_sheet_titles:
@@ -985,12 +1078,10 @@ def move_containers_between_backup_sheets(container_nos, source_sheet_name, targ
                 monthly_values = monthly_ws.get_all_values()
                 if len(monthly_values) >= 2:
                     m_headers = monthly_values[0]
-                    if '컨테이너 번호' in m_headers and '완료일시' in m_headers:
-                        m_col_idx = m_headers.index('컨테이너 번호')
+                    if '완료일시' in m_headers:
                         m_done_idx = m_headers.index('완료일시')
-                        for i, row in enumerate(monthly_values[1:]):
-                            if len(row) > m_col_idx and row[m_col_idx] in container_nos_set:
-                                monthly_ws.update_cell(i + 2, m_done_idx + 1, f"{target_date_str} 00:00:00")
+                        for i in row_indices_matching_keys(monthly_values, target_keys):
+                            monthly_ws.update_cell(i + 1, m_done_idx + 1, f"{target_date_str} 00:00:00")
 
         log_change(f"백업 이동: {container_nos} → '{source_sheet_name}'에서 '{target_daily_name}'으로 이동" +
                    (" (완료일시 수정)" if update_completion_date else ""))

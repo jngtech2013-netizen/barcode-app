@@ -9,8 +9,9 @@ from utils import (
     update_row_in_gsheet,
     update_row_in_backup_sheets,
     backup_data_to_new_sheet,
-    delete_rows_by_container_nos,
     delete_row_from_gsheet,
+    container_key,
+    registered_at_key,
     delete_from_backup_sheets,
     cleanup_old_daily_sheets,
     archive_log_sheet,
@@ -39,16 +40,19 @@ render_app_title()
 
 
 @st.dialog("컨테이너 삭제 확인")
-def confirm_delete_dialog(container_no):
+def confirm_delete_dialog(item):
+    """item 한 건만 삭제한다. 같은 번호의 다른 등록 건('기타' 예외)은 남긴다."""
+    container_no = item.get('컨테이너 번호')
     st.warning(f"'{container_no}' 컨테이너를 영구적으로 삭제합니다. 이 작업은 되돌릴 수 없습니다.")
     c1, c2 = st.columns(2)
     with c1:
         button_marker("danger")
         if st.button("🗑️ 삭제", use_container_width=True):
-            ok, msg = delete_row_from_gsheet(container_no)
+            ok, msg = delete_row_from_gsheet(item)
             if ok:
+                key = container_key(item)
                 st.session_state.container_list = [
-                    c for c in st.session_state.container_list if c.get('컨테이너 번호') != container_no
+                    c for c in st.session_state.container_list if container_key(c) != key
                 ]
                 st.session_state["delete_result_msg"] = ("success", f"'{container_no}' 컨테이너 정보가 삭제되었습니다.")
             else:
@@ -77,13 +81,15 @@ def mgmt_complete_and_backup(updated_data):
 
     반환: (성공여부, 실패 시 오류 메시지 / 성공 시 백업에서 덮어쓴 번호 목록)"""
     cno = updated_data.get('컨테이너 번호')
+    key = container_key(updated_data)  # 등록일시는 수정 폼에서 바뀌지 않으므로 원본과 같은 키
     with st.spinner('선적완료 백업 처리 중...'):
         bok, bres = backup_data_to_new_sheet([updated_data])
-        dok, dres = delete_rows_by_container_nos([cno]) if bok else (False, bres)
+        # 같은 번호의 다른 등록 건은 남기고 이 행만 지운다 (이미 없으면 성공으로 본다)
+        dok, dres = delete_row_from_gsheet(updated_data, missing_ok=True) if bok else (False, bres)
     if not (bok and dok):
         return False, (bres if not bok else dres)
     idx = next((i for i, c in enumerate(st.session_state.container_list)
-                if c.get('컨테이너 번호') == cno), None)
+                if container_key(c) == key), None)
     if idx is not None:
         st.session_state.container_list.pop(idx)
     today_str = datetime.now(timezone(timedelta(hours=9))).date().isoformat()
@@ -102,7 +108,8 @@ def mgmt_undo_last_completed():
     item = snap['item']
     cno = item.get('컨테이너 번호')
     pos = str(item.get('위치') or '').strip()
-    if any(c.get('컨테이너 번호') == cno for c in st.session_state.container_list):
+    # 같은 번호라도 다른 등록 건('기타' 예외)이 목록에 있는 건 괜찮다 — 같은 건만 막는다.
+    if any(container_key(c) == container_key(item) for c in st.session_state.container_list):
         st.session_state.pop('mgmt_last_completed', None)
         return False, "이미 목록에 있어 되돌릴 수 없습니다."
     positions = [str(i) for i in range(1, 10)]
@@ -124,7 +131,7 @@ def mgmt_undo_last_completed():
         ok, msg = add_row_to_gsheet(restore)
         if not ok:
             return False, msg
-        delete_from_backup_sheets([cno], snap['backup_sheet'])  # 백업 중복 제거(베스트에포트)
+        delete_from_backup_sheets([item], snap['backup_sheet'])  # 백업 중복 제거(베스트에포트)
     st.session_state.container_list.append(restore)
     st.session_state.pop('mgmt_last_completed', None)
     log_change(f"관리 페이지 선적완료 되돌리기: {cno} (위치 {restore.get('위치') or '없음'})")
@@ -193,10 +200,18 @@ if _mgmt_msg:
     getattr(st, _mgmt_msg[0])(_mgmt_msg[1])
 
 if st.session_state.container_list:
-    container_numbers_for_edit = [c.get('컨테이너 번호', '') for c in st.session_state.container_list]
-    selected_for_edit = st.selectbox("수정 또는 삭제할 컨테이너를 선택하세요:", container_numbers_for_edit, key="edit_selector")
-    selected_data = next((c for c in st.session_state.container_list if c.get('컨테이너 번호') == selected_for_edit), None)
-    selected_idx = next((i for i, c in enumerate(st.session_state.container_list) if c.get('컨테이너 번호') == selected_for_edit), -1)
+    # 같은 번호가 여러 줄이면('기타' 예외) 출고처·등록일시를 붙여 구분한다.
+    _nos = [c.get('컨테이너 번호', '') for c in st.session_state.container_list]
+    _edit_labels = [
+        f"{no} ({c.get('출고처') or '-'}, 등록 {registered_at_key(c.get('등록일시')) or '-'})"
+        if _nos.count(no) > 1 else no
+        for no, c in zip(_nos, st.session_state.container_list)
+    ]
+    selected_label = st.selectbox("수정 또는 삭제할 컨테이너를 선택하세요:", _edit_labels, key="edit_selector")
+    selected_idx = _edit_labels.index(selected_label) if selected_label in _edit_labels else -1
+    selected_data = st.session_state.container_list[selected_idx] if selected_idx >= 0 else None
+    selected_for_edit = selected_data.get('컨테이너 번호') if selected_data else None
+    selected_key = container_key(selected_data) if selected_data else None
 
     if selected_data:
         registration_time = selected_data.get('등록일시')
@@ -207,7 +222,7 @@ if st.session_state.container_list:
             if completion_time and pd.notna(completion_time):
                 st.info(f"완료일시: {pd.to_datetime(completion_time).strftime('%Y-%m-%d %H:%M')}")
 
-        with st.form(key=f"edit_form_{selected_for_edit}"):
+        with st.form(key=f"edit_form_{selected_label}"):
             st.write(f"**'{selected_for_edit}' 정보 수정**")
             _positions = [str(i) for i in range(1, 10)]
             cur_pos = str(selected_data.get('위치') or '').strip()
@@ -257,7 +272,7 @@ if st.session_state.container_list:
             occupied = {
                 str(c.get('위치') or '').strip()
                 for c in st.session_state.container_list
-                if c.get('상태') == '선적중' and c.get('컨테이너 번호') != selected_for_edit
+                if c.get('상태') == '선적중' and container_key(c) != selected_key
             }
             if new_status == '선적중' and new_pos_val and new_pos_val != RESTORE_SLOT and new_pos_val in occupied:  # 복원 슬롯은 여러 개 허용
                 st.error(f"위치 {new_pos_val}은(는) 이미 사용 중입니다. 다른 위치를 선택하세요.")
@@ -309,7 +324,7 @@ if st.session_state.container_list:
                 st.error(f"되돌리기 실패: {note}")
 
         if delete_clicked:
-            confirm_delete_dialog(selected_for_edit)
+            confirm_delete_dialog(selected_data)
 else:
     st.info("현재 데이터가 없습니다.")
     # 목록이 비어도(마지막 항목을 선적완료한 직후) 되돌리기는 가능하게 한다.
@@ -397,8 +412,10 @@ if spreadsheet:
 
                     # 중복 체크는 세션 데이터(메인 시트와 동기화됨)로 — 매 렌더 전체 재읽기 방지
                     current_data = st.session_state.container_list
-                    existing_nos = {c.get('컨테이너 번호') for c in current_data}
-                    recoverable_df = df_backup[~df_backup['컨테이너 번호'].isin(existing_nos)].copy()
+                    # 같은 번호라도 등록일시가 다른 실적('기타' 예외)은 복구 대상으로 보여준다.
+                    existing_keys = {container_key(c) for c in current_data}
+                    _in_list = [container_key(r) in existing_keys for r in df_backup.to_dict('records')]
+                    recoverable_df = df_backup[[not x for x in _in_list]].copy()
 
                     if recoverable_df.empty:
                         st.success("백업 시트의 모든 데이터가 이미 현재 목록에 존재합니다.")
@@ -482,9 +499,9 @@ if spreadsheet:
                                     log_change(f"데이터 복구: '{selected_backup_sheet}'에서 {len(rows_to_add)}개 선택 복구 (복원 슬롯)")
 
                                     # 해당 일별/월별 시트에서만 삭제
-                                    container_nos = [r.get('컨테이너 번호') for r in rows_to_add]
+                                    # (번호, 등록일시)가 같은 행만 정리 — 같은 번호의 다른 실적은 남긴다
                                     with st.spinner('백업 시트에서 복구된 데이터를 정리하는 중...'):
-                                        del_success, del_result = delete_from_backup_sheets(container_nos, selected_backup_sheet)
+                                        del_success, del_result = delete_from_backup_sheets(rows_to_add, selected_backup_sheet)
                                     if del_success:
                                         st.success(f"{len(rows_to_add)}개 복구 완료 — 등록 페이지 '복원' 슬롯에 표시됩니다. (백업 시트에서 {del_result}행 정리)")
                                     else:
@@ -602,18 +619,30 @@ if spreadsheet_move:
                         source_df = pd.DataFrame(source_values[1:], columns=source_headers, dtype=str)
                         source_df.replace('', pd.NA, inplace=True)
 
-                        # 컨테이너 선택 (멀티셀렉트)
-                        container_options = source_df['컨테이너 번호'].dropna().tolist()
-                        selected_containers = st.multiselect(
+                        # 컨테이너 선택 (멀티셀렉트) — 같은 번호가 여러 건이면('기타' 예외)
+                        # 출고처·등록일시를 붙여 항목마다 구분되게 한다.
+                        source_records = [r for r in source_df.to_dict('records')
+                                          if pd.notna(r.get('컨테이너 번호'))]
+                        _move_nos = [r['컨테이너 번호'] for r in source_records]
+                        move_labels = [
+                            f"{r['컨테이너 번호']} ({r.get('출고처') if pd.notna(r.get('출고처')) else '-'}, "
+                            f"등록 {registered_at_key(r.get('등록일시')) or '-'})"
+                            if _move_nos.count(r['컨테이너 번호']) > 1 else r['컨테이너 번호']
+                            for r in source_records
+                        ]
+                        label_to_record = dict(zip(move_labels, source_records))
+                        selected_labels = st.multiselect(
                             "이동할 컨테이너 선택",
-                            container_options,
+                            list(label_to_record.keys()),
                             key="move_containers"
                         )
+                        selected_records = [label_to_record[l] for l in selected_labels if l in label_to_record]
+                        selected_containers = selected_records
 
                         if selected_containers:
-                            # 선택된 컨테이너 미리보기
-                            preview_df = source_df[source_df['컨테이너 번호'].isin(selected_containers)]
-                            display_cols = [c for c in ['컨테이너 번호', '출고처', '피트수', '상태', '완료일시'] if c in preview_df.columns]
+                            # 선택된 컨테이너 미리보기 (선택한 그 행들만)
+                            preview_df = pd.DataFrame(selected_records)
+                            display_cols = [c for c in ['컨테이너 번호', '출고처', '피트수', '상태', '등록일시', '완료일시'] if c in preview_df.columns]
                             st.dataframe(preview_df[display_cols], use_container_width=True, hide_index=True)
 
                             st.markdown("##### 2단계 - 대상 날짜 및 옵션 설정")
@@ -649,7 +678,7 @@ if spreadsheet_move:
                             if st.button("📁 선택한 컨테이너 이동", use_container_width=True):
                                 with st.spinner("데이터를 이동하는 중..."):
                                     success, result = move_containers_between_backup_sheets(
-                                        container_nos=selected_containers,
+                                        items=selected_records,
                                         source_sheet_name=source_sheet,
                                         target_date_str=target_date_str,
                                         update_completion_date=update_done_time

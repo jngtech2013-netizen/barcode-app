@@ -22,7 +22,8 @@ from utils import (
     BACKUP_PREFIX,
     RESTORE_SLOT,
     log_change,
-    delete_rows_by_container_nos,
+    delete_row_from_gsheet,
+    container_key,
     apply_sidebar_style,
     render_app_title,
     get_destinations,
@@ -105,17 +106,24 @@ def clear_form_inputs():
     st.session_state["form_destination"] = dests[0] if dests else ""
     st.session_state["form_feet"] = "40"
 
-def complete_and_backup_container(container_no, record_undo=True):
+def find_container_index(key):
+    """세션 목록에서 (번호, 등록일시) 키가 같은 컨테이너의 인덱스. 없으면 None."""
+    return next((i for i, c in enumerate(st.session_state.container_list)
+                 if container_key(c) == key), None)
+
+def complete_and_backup_container(key, record_undo=True):
     """컨테이너를 선적완료 처리해 일별/월별 백업으로 옮기고 메인 시트·세션에서 제거한다.
     (선적완료 = 자동 백업+제거. 데이터 백업 버튼을 대체한다.)
+    key: container_key()로 만든 (번호, 등록일시). 같은 번호가 여러 줄이어도('기타' 예외)
+         정확히 그 등록 건만 백업·삭제한다.
     record_undo=True면 '방금 선적완료 되돌리기'용 스냅샷을 저장한다.
 
     반환: (성공여부, 실패 시 오류 메시지 / 성공 시 백업에서 덮어쓴 번호 목록)"""
-    idx = next((i for i, c in enumerate(st.session_state.container_list)
-                if c.get('컨테이너 번호') == container_no), None)
+    idx = find_container_index(key)
     if idx is None:
         return False, "컨테이너를 찾을 수 없습니다."
     original = st.session_state.container_list[idx].copy()  # 선적중 원본(되돌리기용)
+    container_no = original.get('컨테이너 번호')
     item = original.copy()
     item['상태'] = '선적완료'
     item['완료일시'] = pd.to_datetime(get_korea_now().replace(tzinfo=None))
@@ -123,7 +131,8 @@ def complete_and_backup_container(container_no, record_undo=True):
         ok, res = backup_data_to_new_sheet([item])
         if not ok:
             return False, res
-        dok, dres = delete_rows_by_container_nos([container_no])
+        # 같은 번호의 다른 등록 건은 남기고 이 행만 지운다 (이미 없으면 성공으로 본다)
+        dok, dres = delete_row_from_gsheet(original, missing_ok=True)
         if not dok:
             return False, dres
     st.session_state.container_list.pop(idx)
@@ -144,7 +153,8 @@ def undo_last_completed():
     original = snap['item']
     cno = original.get('컨테이너 번호')
     pos = str(original.get('위치') or '').strip()
-    if any(c.get('컨테이너 번호') == cno for c in st.session_state.container_list):
+    # 같은 번호라도 다른 등록 건('기타' 예외)이 목록에 있는 건 괜찮다 — 같은 건만 막는다.
+    if find_container_index(container_key(original)) is not None:
         st.session_state.pop('last_completed', None)
         return False, "이미 목록에 있어 되돌릴 수 없습니다."
     # 원래 위치가 다른 선적중 컨테이너에 점유됐으면 막는다.
@@ -166,7 +176,7 @@ def undo_last_completed():
         ok, msg = add_row_to_gsheet(restore)
         if not ok:
             return False, msg
-        delete_from_backup_sheets([cno], snap['backup_sheet'])  # 백업 중복 제거(베스트에포트)
+        delete_from_backup_sheets([original], snap['backup_sheet'])  # 백업 중복 제거(베스트에포트)
     st.session_state.container_list.append(restore)
     st.session_state.pop('last_completed', None)
     log_change(f"선적완료 되돌리기: {cno} (위치 {restore.get('위치') or '없음'})")
@@ -187,16 +197,17 @@ def register_new_container(new_container):
         st.session_state["form_error_message"] = f"등록 실패: {message}. 잠시 후 다시 시도해주세요."
 
 @st.dialog("✏️ 컨테이너 정보 수정")
-def edit_container_dialog(container_no):
+def edit_container_dialog(key):
     """현황 표의 ✏️ 칸을 체크했을 때 뜨는 수정 팝업.
     위치/출고처/피트수/씰번호를 바로 수정한다.
+    key: (번호, 등록일시) — 같은 번호가 여러 줄이어도 그 등록 건만 수정한다.
     (선적완료는 표의 '선적완료' 체크로 처리하므로 상태는 다루지 않는다.)"""
-    idx = next((i for i, c in enumerate(st.session_state.container_list)
-                if c.get('컨테이너 번호') == container_no), None)
+    idx = find_container_index(key)
     if idx is None:
         st.error("컨테이너를 찾을 수 없습니다. 새로고침 후 다시 시도해주세요.")
         return
     data = st.session_state.container_list[idx]
+    container_no = data.get('컨테이너 번호')
     st.markdown(f"**{container_no}**")
 
     cur_pos = str(data.get('위치') or '').strip()
@@ -230,7 +241,7 @@ def edit_container_dialog(container_no):
         occupied = {
             str(c.get('위치') or '').strip()
             for c in st.session_state.container_list
-            if c.get('상태') == '선적중' and c.get('컨테이너 번호') != container_no
+            if c.get('상태') == '선적중' and container_key(c) != key
         }
         if new_pos != RESTORE_SLOT and new_pos in occupied:  # 복원 슬롯은 여러 개 허용
             st.error(f"위치 {new_pos}은(는) 이미 사용 중입니다. 다른 위치를 선택하세요.")
@@ -265,26 +276,29 @@ def confirm_slot_takeover():
         button_marker("primary")
         if st.button("선적완료 후 등록", use_container_width=True):
             # 기존(점유) 컨테이너 출고처가 미정이면 선적완료(백업)할 수 없으므로 차단한다.
-            occupant = next((c for c in st.session_state.container_list
-                             if c.get('컨테이너 번호') == occ_no), None)
+            occ_key = st.session_state.get("pending_slot_occupant_key")
+            occ_idx = find_container_index(occ_key)
+            occupant = st.session_state.container_list[occ_idx] if occ_idx is not None else None
             if occupant and str(occupant.get('출고처') or '').strip() == UNDECIDED:
                 st.error(
                     f"기존 컨테이너 '{occ_no}'의 출고처가 '{UNDECIDED}'입니다.\n"
                     f"먼저 출고처를 지정해야 선적완료(백업)하고 등록할 수 있습니다."
                 )
                 return
-            ok, err = complete_and_backup_container(occ_no, record_undo=False)
+            ok, err = complete_and_backup_container(occ_key, record_undo=False)
             if not ok:
                 st.error(f"기존 컨테이너 처리 실패: {err}")
                 return
             st.session_state.pop("pending_new_container", None)
             st.session_state.pop("pending_slot_occupant", None)
+            st.session_state.pop("pending_slot_occupant_key", None)
             register_new_container(new_c)  # 내부에서 rerun
     with c2:
         button_marker("neutral")
         if st.button("취소", use_container_width=True):
             st.session_state.pop("pending_new_container", None)
             st.session_state.pop("pending_slot_occupant", None)
+            st.session_state.pop("pending_slot_occupant_key", None)
             st.rerun()
 
 
@@ -451,6 +465,9 @@ with st.container(border=True):
             '선적완료': False, '수정': False,
         }
 
+    # 표의 각 행에 들어간 실제 컨테이너(빈 슬롯은 None). 같은 번호가 여러 줄일 수 있으므로
+    # ('기타' 예외) 체크된 행은 번호가 아니라 이 목록의 같은 위치 항목으로 대상을 정한다.
+    row_items = [slot_map.get(pos) for pos in POSITIONS] + restore_slot_containers
     table_rows = [_slot_row(pos, slot_map.get(pos)) for pos in POSITIONS]
     # 복원 전용 슬롯: 관리 페이지에서 개별 복원한 컨테이너가 있을 때만 행이 나타난다
     table_rows.extend(_slot_row(RESTORE_SLOT, c) for c in restore_slot_containers)
@@ -463,7 +480,9 @@ with st.container(border=True):
     # 그래서 키를 그대로 두면 이전 컨테이너에 한 체크가 그 자리에 새로 온 컨테이너에
     # 그대로 적용된다(선적완료 → 등록하자마자 백업, 출력선택 → 엉뚱한 라벨 인쇄).
     # 슬롯↔컨테이너 구성이 달라지면 키를 회전해 이전 체크를 버린다.
-    table_sig = tuple((r['위치'], r['컨테이너 번호']) for r in table_rows)
+    # 같은 번호라도 다른 등록 건으로 바뀌면 체크를 버려야 하므로 등록일시까지 포함한다.
+    table_sig = tuple((r['위치'], container_key(it) if it else None)
+                      for r, it in zip(table_rows, row_items))
     if st.session_state.get('table_sig') != table_sig:
         st.session_state['table_sig'] = table_sig
         st.session_state['editor_rev'] = st.session_state.get('editor_rev', 0) + 1
@@ -492,13 +511,15 @@ with st.container(border=True):
     )
 
     # ✏️ 수정 체크 감지 (컨테이너가 있는 슬롯만) → 키를 회전해 표를 초기화한 뒤 팝업을 연다.
-    newly_checked = [
-        row['컨테이너 번호'] for _, row in edited_df.iterrows()
-        if row.get('수정') and row.get('컨테이너 번호')
-    ]
+    # edited_df는 display_df와 같은 행 순서(RangeIndex)라 i번째 행 = row_items[i]
+    def _checked_items(col):
+        return [row_items[i] for i, (_, row) in enumerate(edited_df.iterrows())
+                if row.get(col) and row_items[i]]
+
+    newly_checked = _checked_items('수정')
     if newly_checked:
         st.session_state['editor_rev'] = st.session_state.get('editor_rev', 0) + 1
-        st.session_state['pending_edit'] = newly_checked[0]
+        st.session_state['pending_edit'] = container_key(newly_checked[0])
         st.rerun()
 
     # 초기화된 표가 그려진 다음 런에서 팝업을 연다.
@@ -506,21 +527,18 @@ with st.container(border=True):
         edit_container_dialog(st.session_state.pop('pending_edit'))
 
     # 선적완료 체크 → 자동 백업 + 메인 시트/목록에서 제거 (데이터 백업 버튼 대체)
-    to_complete = [
-        row['컨테이너 번호'] for _, row in edited_df.iterrows()
-        if row.get('선적완료') and row.get('컨테이너 번호')
-    ]
+    to_complete = _checked_items('선적완료')
     if to_complete:
-        cno = to_complete[0]
+        target = to_complete[0]  # 체크한 그 행의 컨테이너 (같은 번호의 다른 줄이 아님)
+        cno = target.get('컨테이너 번호')
         # 처리했으면 성공·실패·차단 어느 쪽이든 체크를 비운다.
         # (실패해서 표 내용이 그대로면 위 table_sig 회전이 걸리지 않으므로 여기서 처리한다)
         st.session_state['editor_rev'] = st.session_state.get('editor_rev', 0) + 1
-        target = next((c for c in st.session_state.container_list if c.get('컨테이너 번호') == cno), None)
-        if target and str(target.get('출고처') or '').strip() == UNDECIDED:
+        if str(target.get('출고처') or '').strip() == UNDECIDED:
             # 출고처 미정이면 백업 차단 → 팝업으로 안내
             st.session_state['undecided_block'] = cno
         else:
-            ok, res = complete_and_backup_container(cno)
+            ok, res = complete_and_backup_container(container_key(target))
             if ok:
                 # 같은 번호가 이미 백업에 있었으면 조용히 바뀌지 않도록 안내한다(로그에도 남는다).
                 note = " (기존 백업 기록을 덮어썼습니다)" if res else ""
@@ -627,15 +645,20 @@ with st.container(border=True):
         # 빈 값 / 형식 / 4번째 자리 U / 체크디지트를 한 번에 검사하고 사유별 메시지를 띄운다.
         cno_error = container_no_error(container_no)
         # 중복은 '오늘 등록된 것'만 막는다 (번호는 재사용되므로 과거 등록분은 허용).
+        # 단, 기존·신규 중 한쪽만 '기타'(반입자재)면 하차 후 재선적이므로 허용한다.
         dup = None if cno_error else find_same_day_duplicate(
-            st.session_state.container_list, container_no, get_korea_now().date())
+            st.session_state.container_list, container_no, get_korea_now().date(),
+            new_destination=destination)
         if cno_error:
             st.session_state["form_error_message"] = cno_error
         elif dup:
             dup_pos = str(dup.get('위치') or '').strip()
-            where = f" (위치 {dup_pos})" if dup_pos else ""
+            dup_dest = str(dup.get('출고처') or '').strip() or '없음'
+            where = f"위치 {dup_pos}, " if dup_pos else ""
             st.session_state["form_error_message"] = (
-                f"오늘 이미 등록된 컨테이너 번호입니다: {container_no}{where}"
+                f"오늘 이미 등록된 컨테이너 번호입니다: {container_no} "
+                f"({where}출고처 {dup_dest}). "
+                f"같은 번호는 기존·신규 중 한쪽만 '기타'일 때만 등록할 수 있습니다."
             )
         else:
             naive_datetime = get_korea_now().replace(tzinfo=None)
@@ -651,6 +674,7 @@ with st.container(border=True):
             if occupant:
                 st.session_state["pending_new_container"] = new_container
                 st.session_state["pending_slot_occupant"] = occupant.get('컨테이너 번호')
+                st.session_state["pending_slot_occupant_key"] = container_key(occupant)
                 st.rerun()
             else:
                 register_new_container(new_container)  # 내부에서 rerun
