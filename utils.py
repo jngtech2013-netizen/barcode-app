@@ -199,10 +199,13 @@ def normalize_container_no(value) -> str:
 
 
 def registered_at_key(value) -> str:
-    """등록일시를 행 식별용 문자열(분 단위, 'YYYY-MM-DD HH:MM')로 맞춘다.
+    """등록일시를 행 식별용 문자열(초 단위, 'YYYY-MM-DD HH:MM:SS')로 맞춘다.
 
-    세션에는 Timestamp(초·마이크로초 포함), 시트에서는 문자열로 읽히므로 그대로 비교하면
-    어긋난다. 분 단위로 맞춰 비교한다. 빈 값/NaT는 '', 해석 불가 값은 원문 그대로.
+    세션에는 Timestamp(마이크로초 포함), 시트에서는 '2026-12-25 8:20:31' 같은 문자열로
+    읽히므로 그대로 비교하면 어긋난다. 파싱해 초 단위로 맞춰 비교한다.
+    (분 단위로 비교하면 같은 분에 등록된 기타/베트남 두 건이 같은 건으로 묶여
+     백업이 덮어써진다 — 실제로 08:20:23 / 08:20:31 등록 건에서 발생했다.)
+    빈 값/NaT는 '', 해석 불가 값은 원문 그대로.
     """
     if value is None:
         return ''
@@ -215,7 +218,7 @@ def registered_at_key(value) -> str:
     if not s:
         return ''
     ts = pd.to_datetime(s, errors='coerce')
-    return ts.strftime('%Y-%m-%d %H:%M') if pd.notna(ts) else s
+    return ts.strftime('%Y-%m-%d %H:%M:%S') if pd.notna(ts) else s
 
 
 def container_key(item) -> tuple:

@@ -171,6 +171,25 @@ def test_complete_both_keeps_two_records_in_backup(ss):
     assert _dests(ss.worksheet(MAIN_SHEET_NAME)) == ['박닌']
 
 
+def test_same_minute_registrations_stay_separate(ss):
+    # 실제 발생 사례 재현: 기타 08:20:23, 베트남 08:20:31 (같은 분)
+    other = {**OTHER, '등록일시': pd.Timestamp('2026-12-25 08:20:23.4'), '위치': '9'}
+    viet = {**VIETNAM, '등록일시': pd.Timestamp('2026-12-25 08:20:31.7'), '위치': '8'}
+    main = ss.add(MAIN_SHEET_NAME, [SHEET_HEADERS, _sheet_row(other), _sheet_row(viet)])
+    # 시트는 '8:20:23'처럼 시(hour) 앞 0 없이 보여준다
+    for r in main.rows[1:]:
+        r[5] = r[5].replace(' 08:', ' 8:')
+    # 베트남 먼저 완료 → 메인에서 베트남 줄만 빠져야 한다
+    utils.backup_data_to_new_sheet([_completed(viet, '2026-12-25 08:20:49')])
+    assert utils.delete_row_from_gsheet(viet, missing_ok=True)[0]
+    assert _dests(main) == ['기타']
+    ok, overwritten = utils.backup_data_to_new_sheet([_completed(other, '2026-12-25 08:20:55')])
+    assert ok and overwritten == []
+    daily, monthly = _today_names()
+    assert _dests(ss.worksheet(daily)) == ['기타', '베트남']
+    assert _dests(ss.worksheet(monthly)) == ['기타', '베트남']
+
+
 def test_rebackup_same_registration_overwrites_not_duplicates(ss):
     _main(ss)
     utils.backup_data_to_new_sheet([_completed(VIETNAM, '2026-07-30 15:00:00')])

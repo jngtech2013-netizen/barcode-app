@@ -248,14 +248,26 @@ def test_merge_keeps_both_records_when_registered_at_differs():
 
 
 def test_merge_matches_same_registration_despite_format():
-    # 세션(초 포함)과 시트(표시 형식) 값이 달라도 같은 분이면 같은 등록 건으로 본다
+    # 시트 표시 형식('9:00:27')과 세션 값(마이크로초 포함)이 달라도 같은 초면 같은 등록 건
     existing = backup_values_to_frame([
         SHEET_HEADERS,
-        ['ABCU1234560', '박닌', '20', '', '선적완료', '2026-07-30 9:00:00', '', '3'],
+        ['ABCU1234560', '박닌', '20', '', '선적완료', '2026-07-30 9:00:27', '', '3'],
     ])
     new = _new_frame([{'컨테이너 번호': 'ABCU1234560', '출고처': '박닌',
                        '등록일시': '2026-07-30 09:00:27'}])
     assert len(merge_backup_frames(existing, new)) == 1
+
+
+def test_merge_keeps_both_when_registered_in_same_minute():
+    # 실제 발생 사례: 기타 08:20:23, 베트남 08:20:31 등록 → 같은 분이어도 2건 모두 유지
+    existing = backup_values_to_frame([
+        SHEET_HEADERS,
+        ['ABCU1234560', '기타', '40', '', '선적완료', '2026-12-25 8:20:23', '2026-12-25 8:20:38', '9'],
+    ])
+    new = _new_frame([{'컨테이너 번호': 'ABCU1234560', '출고처': '베트남', '상태': '선적완료',
+                       '등록일시': '2026-12-25 08:20:31', '완료일시': '2026-12-25 08:20:49'}])
+    assert overlapping_container_nos(existing, new) == []
+    assert sorted(merge_backup_frames(existing, new)['출고처']) == ['기타', '베트남']
 
 
 def test_merge_appends_when_no_overlap():
@@ -287,16 +299,17 @@ def test_overlapping_reports_each_number_once():
 
 
 # --- 행 식별 키 (번호 + 등록일시) ---
-def test_registered_at_key_normalizes_to_minute():
-    assert registered_at_key(pd.Timestamp("2026-07-30 09:05:41.123")) == "2026-07-30 09:05"
-    assert registered_at_key("2026-07-30 9:05:00") == "2026-07-30 09:05"
+def test_registered_at_key_normalizes_to_second():
+    assert registered_at_key(pd.Timestamp("2026-07-30 09:05:41.123")) == "2026-07-30 09:05:41"
+    assert registered_at_key("2026-07-30 9:05:41") == "2026-07-30 09:05:41"
+    assert registered_at_key("2026-12-25 8:20:23") != registered_at_key("2026-12-25 8:20:31")
     assert registered_at_key(None) == ""
     assert registered_at_key(pd.NaT) == ""
     assert registered_at_key("") == ""
 
 
 def test_container_key_distinguishes_same_number():
-    a = {'컨테이너 번호': 'ABCU1234560', '등록일시': pd.Timestamp("2026-07-30 09:00:10")}
+    a = {'컨테이너 번호': 'ABCU1234560', '등록일시': pd.Timestamp("2026-07-30 09:00:00.512")}
     b = {'컨테이너 번호': 'ABCU1234560', '등록일시': pd.Timestamp("2026-07-30 13:00:00")}
     a_sheet = {'컨테이너 번호': ' abcu1234560 ', '등록일시': '2026-07-30 09:00:00'}
     assert container_key(a) != container_key(b)
@@ -310,7 +323,7 @@ def test_find_row_indices_by_key_picks_only_that_registration():
         ['MSCU1234566', '박닌', '40', '', '선적중', '2026-07-30 10:00:00', '', '2'],
         ['ABCU1234560', '베트남', '40', '', '선적중', '2026-07-30 13:00:00', '', '3'],
     ]
-    assert find_row_indices_by_key(values, 'ABCU1234560', pd.Timestamp("2026-07-30 13:00:05")) == [3]
+    assert find_row_indices_by_key(values, 'ABCU1234560', pd.Timestamp("2026-07-30 13:00:00.9")) == [3]
     assert find_row_indices_by_key(values, 'ABCU1234560', "2026-07-30 09:00:00") == [1]
     assert find_row_indices_by_key(values, 'ABCU1234560', "2026-07-29 09:00:00") == []
 
