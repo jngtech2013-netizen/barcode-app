@@ -1,7 +1,6 @@
 streamlit
 pandas
-qrcode[pil]
+python-barcode[images]
 Pillow
 gspread
 google-auth
-requests
